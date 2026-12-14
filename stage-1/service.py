@@ -746,7 +746,8 @@ def do_import(conn, raw: bytes) -> None:
     foreign = invalid("not a document this service exported")
     document = parse_body(raw)
     if set(document) != {"format", "version", "tables", "checksum"} or \
-            document["format"] != EXPORT_FORMAT or document["version"] != EXPORT_VERSION or \
+            document["format"] != EXPORT_FORMAT or type(document["version"]) is not int or \
+            document["version"] != EXPORT_VERSION or \
             not isinstance(document["checksum"], str) or \
             not re.fullmatch(r"[0-9a-f]{64}", document["checksum"], re.ASCII):
         raise foreign
