@@ -200,8 +200,10 @@ def parse_body(raw: bytes):
     try:
         text = (raw or b"").decode("utf-8")
         body = json.loads(text, parse_constant=_reject_constant)
-    except (UnicodeDecodeError, ValueError, RecursionError) as error:
-        raise invalid(f"the body is not JSON: {error}") from None
+        # JSON escapes can spell a lone surrogate, which no UTF-8 text (or SQLite) holds.
+        json.dumps(body, ensure_ascii=False).encode("utf-8")
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise invalid(f"the body is not JSON text: {error}") from None
     if not isinstance(body, dict):
         raise invalid("the body must be a JSON object")
     return body
@@ -745,7 +747,8 @@ def do_import(conn, raw: bytes) -> None:
     document = parse_body(raw)
     if set(document) != {"format", "version", "tables", "checksum"} or \
             document["format"] != EXPORT_FORMAT or document["version"] != EXPORT_VERSION or \
-            not isinstance(document["checksum"], str):
+            not isinstance(document["checksum"], str) or \
+            not re.fullmatch(r"[0-9a-f]{64}", document["checksum"], re.ASCII):
         raise foreign
     tables = document["tables"]
     if not isinstance(tables, dict) or set(tables) != set(TABLES):
@@ -756,7 +759,7 @@ def do_import(conn, raw: bytes) -> None:
                 isinstance(row, list) and len(row) == len(columns) and
                 all(_cell_ok(cell, kind) for cell, kind in zip(row, kinds)) for row in rows):
             raise foreign
-    if not hmac.compare_digest(document["checksum"].encode(), checksum(tables).encode()):
+    if not hmac.compare_digest(document["checksum"], checksum(tables)):
         raise foreign
     if [row[0] for row in tables["meta"]] != ["day"] or \
             not re.fullmatch(r"0|[1-9][0-9]*", tables["meta"][0][1]):
