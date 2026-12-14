@@ -12,6 +12,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import service
 
+sys.set_int_max_str_digits(0)
+
 DB_PATH = os.environ.get("EXPOSURE_DB", "/data/exposure.sqlite")
 
 
