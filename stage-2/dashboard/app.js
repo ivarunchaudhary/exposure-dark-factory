@@ -79,26 +79,38 @@
     var headers = { Authorization: "Bearer " + token, Accept: "application/json" };
     var query = "limit=50";
     if (ecosystem) query += "&ecosystem=" + encodeURIComponent(ecosystem);
-    Promise.all([
-      fetch("/summary", { headers: headers, signal: inflight.signal }),
-      fetch("/exposures?" + query, { headers: headers, signal: inflight.signal })
-    ]).then(function (responses) {
+    fetch("/summary", { headers: headers, signal: inflight.signal }).then(function (summaryRes) {
       if (mine !== seq) return null;
-      if (!responses[0].ok || !responses[1].ok) {
+      if (!summaryRes.ok) {
         showError("The token is not the ops token.");
         return null;
       }
-      return Promise.all([responses[0].text(), responses[1].text()]);
-    }).then(function (bodies) {
-      if (!bodies || mine !== seq) return;
-      var summary = parseExact(bodies[0]);
-      var listed = parseExact(bodies[1]);
-      if (!summary || summary.error || !listed || listed.error || !Array.isArray(listed.exposures)) {
+      return summaryRes.text().then(function (summaryText) {
+        if (mine !== seq) return null;
+        var summary = parseExact(summaryText);
+        if (!summary || summary.error) {
+          showError("The token is not the ops token.");
+          return null;
+        }
+        return fetch("/exposures?" + query, { headers: headers, signal: inflight.signal }).then(function (expRes) {
+          if (mine !== seq) return null;
+          if (!expRes.ok) {
+            showError("The token is not the ops token.");
+            return null;
+          }
+          return expRes.text().then(function (expText) {
+            return { summary: summary, listed: parseExact(expText) };
+          });
+        });
+      });
+    }).then(function (parsed) {
+      if (!parsed || mine !== seq) return;
+      if (!parsed.listed || parsed.listed.error || !Array.isArray(parsed.listed.exposures)) {
         showError("The token is not the ops token.");
         return;
       }
       opened = true;
-      showFleet(summary, listed.exposures);
+      showFleet(parsed.summary, parsed.listed.exposures);
       if (ecosystem !== el("exposures-ecosystem").value) load();
     }).catch(function (err) {
       if (err && err.name === "AbortError") return;
