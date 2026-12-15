@@ -488,6 +488,7 @@ def _check_responses(tables, callers, deployments, today) -> None:  # pylint: di
     was. Each success answers its own request and accounts for exactly one durable event,
     and every event has its success; the latest success is the highest accepted day."""
     events = _ledger(tables)
+    seen_deployments: list = []
     advisory_ids = {row[0] for row in tables["advisories"]}
     highest, seen = 0, set()
     for caller, key, path, body, status, response in tables["responses"]:
@@ -521,6 +522,8 @@ def _check_responses(tables, callers, deployments, today) -> None:  # pylint: di
             event = _event(kind, ident, request, answer[name], deployments)
             need(events.get(event, 0) > 0, f"a {kind} success has no matching record")
             events[event] -= 1
+            if kind in ("scans", "changes"):
+                seen_deployments.append((kind, event, answer[name]))
         else:
             error = answer.get("error") if isinstance(answer, dict) else None
             need(isinstance(answer, dict) and set(answer) == {"error"} and
@@ -528,3 +531,66 @@ def _check_responses(tables, callers, deployments, today) -> None:  # pylint: di
                  REFUSALS.get(error["code"]) == status, "a refusal is not one stage 1 gives")
     need(highest == today, "the highest accepted day is not the latest success")
     need(not any(events.values()), "a record has no completed response")
+    _check_history(tables, deployments, seen_deployments)
+
+
+def _check_history(tables, deployments, seen) -> None:  # pylint: disable=too-many-locals
+    """Each cached scan or change answer shows the deployment's criticality and windows as
+    they stood when it was given. A field takes its reset value (unknown, unless no change
+    ever set it, when it is the stored one) and then each value the changes set, in order.
+    A change's answer follows its own change exactly; a scan's answer on day D follows every
+    change before D and any of the changes on D, since same-day order is not recorded. All
+    answers before a field's first change show one and the same reset value."""
+    for table in ("scans", "changes"):
+        days = [int(row[2]) for row in sorted(tables[table])]
+        need(days == sorted(days), f"{table} are out of day order")
+    line: dict[tuple, list] = {}
+    for seq, deployment_id, day, criticality, windows in sorted(tables["changes"]):
+        if criticality is not None:
+            line.setdefault((deployment_id, "criticality"), []).append(
+                (seq, int(day), criticality))
+        if windows is not None:
+            line.setdefault((deployment_id, "windows"), []).append((seq, int(day),
+                                                                    _json(windows)))
+    change_seqs: dict[tuple, list] = {}
+    for seq, deployment_id, day, criticality, windows in tables["changes"]:
+        change_seqs.setdefault((deployment_id, int(day), canonical(criticality),
+                                None if windows is None else canonical(_json(windows))),
+                               []).append(seq)
+    scans: dict[str, list] = {}
+    for _seq, deployment_id, day, packages in sorted(tables["scans"]):
+        listed = _json(packages)
+        scans.setdefault(deployment_id, []).append((int(day), {
+            "packages": sorted(listed, key=lambda p: p["package"]), "last_scan_day": int(day)}))
+    reset: dict[tuple, object] = {}
+    for kind, event, record in seen:
+        deployment_id, day = event[1], event[2]
+        if kind == "changes":
+            # What it ran: after every scan before the change's day and any of that day's.
+            history = scans.get(deployment_id, [])
+            low = sum(1 for d, _ in history if d < day)
+            states = [history[k - 1][1] if k else {"packages": [], "last_scan_day": None}
+                      for k in range(low, sum(1 for d, _ in history if d <= day) + 1)]
+            need(any(same({f: record[f] for f in ("packages", "last_scan_day")}, state)
+                     for state in states),
+                 f"a cached change answer shows {deployment_id} running what no scan reported")
+        for field in ("criticality", "windows"):
+            steps = line.get((deployment_id, field), [])
+            if kind == "changes":
+                options = {sum(1 for s, _, _ in steps if s <= seq)
+                           for seq in change_seqs[event[1:]]}
+            else:
+                low = sum(1 for _, d, _ in steps if d < day)
+                options = set(range(low, sum(1 for _, d, _ in steps if d <= day) + 1))
+            if any(same(record[field], steps[k - 1][2]) for k in options if k):
+                continue
+            need(0 in options, f"a cached answer shows {deployment_id}'s {field} as no "
+                               "change had set it")
+            first = reset.setdefault((deployment_id, field), record[field])
+            need(same(first, record[field]),
+                 f"cached answers disagree on {deployment_id}'s first {field}")
+    for deployment_id, (_team, criticality, windows, _scan) in deployments.items():
+        for field, stored in (("criticality", criticality), ("windows", windows)):
+            if not line.get((deployment_id, field)) and (deployment_id, field) in reset:
+                need(same(reset[(deployment_id, field)], stored),
+                     f"a cached answer shows {deployment_id}'s unchanged {field} otherwise")
