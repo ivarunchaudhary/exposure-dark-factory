@@ -33,7 +33,7 @@ COLUMNS = {
     "closed_exposures": 8, "plans": 3, "responses": 6,
 }
 KINDS = {
-    "meta": "tt", "tokens": "tti", "teams": "t", "deployments": ("t", "t", "i", "j", "d?"),
+    "meta": ("t", "d"), "tokens": "tti", "teams": "t", "deployments": ("t", "t", "i", "j", "d?"),
     "running": "ttt", "scans": ("i", "t", "d", "j"), "changes": ("i", "t", "d", "i?", "j?"),
     "grants": ("i", "t", "t", "d"), "releases": ("t", "t", "d", "i", "i", "i"),
     "advisories": ("t", "t", "j", "i", "i", "d", "d?"),
@@ -46,6 +46,8 @@ IDENT = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 DAY = re.compile(r"0|[1-9][0-9]*")
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))
 # What each stage-1 path answers on success: status and the record's name.
+ROLE = {"tokens": "ops", "releases": "feed", "advisories": "feed", "exploited": "feed",
+        "scans": "scanner", "changes": "ops", "plans": "ops"}
 SUCCESS = {"tokens": (200, "token"), "releases": (201, "release"),
            "advisories": (201, "advisory"), "exploited": (200, "advisory"),
            "scans": (200, "deployment"), "changes": (200, "deployment"),
@@ -318,11 +320,7 @@ def _take_over(document: dict) -> dict:  # pylint: disable=too-many-locals,too-m
               "package": u["package"], "version": u["version"]} for u in listed])])
     need(len({row[0] for row in plan_rows}) == len(plan_rows), "two plans for one day")
 
-    _check_responses(tables["responses"], callers, deployments, advisories, today, {
-        "releases": len(release_rows), "advisories": len(advisories),
-        "exploited": sum(1 for row in tables["advisories"] if row[6] is not None),
-        "scans": len(scan_rows), "changes": len(tables["changes"]),
-        "tokens": len(tables["grants"]), "plans": len(plan_rows)})
+    _check_responses(tables, callers, deployments, today)
 
     return {
         "meta": [list(row) for row in tables["meta"]],
@@ -397,26 +395,118 @@ def _rule_2(running: dict, released: dict, advisories: dict) -> dict:
     return found
 
 
-def _check_responses(rows, callers, deployments, advisories, today, made) -> None:  # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
-    """Every completed response is one the stage-1 API could have given, it replays as it
-    was, and the successes account for every record and for the highest accepted day."""
-    successes: dict[str, int] = {}
+def _ledger(tables: dict) -> dict:
+    """Every durable event a stage-1 success leaves, keyed as its response describes it."""
+    events: dict[tuple, int] = {}
+
+    def add(*key):
+        events[key] = events.get(key, 0) + 1
+    for package, version, day, *_numbers in tables["releases"]:
+        add("releases", package, version, int(day))
+    for advisory_id, package, ranges, severity, likelihood, published, exploited in \
+            tables["advisories"]:
+        add("advisories", canonical({
+            "advisory_id": advisory_id, "package": package, "ranges": _json(ranges),
+            "severity": severity, "likelihood": likelihood, "published_day": int(published),
+            "exploited_day": None}))
+        if exploited is not None:
+            add("exploited", canonical({
+                "advisory_id": advisory_id, "package": package, "ranges": _json(ranges),
+                "severity": severity, "likelihood": likelihood,
+                "published_day": int(published), "exploited_day": int(exploited)}))
+    for _seq, deployment_id, day, packages in tables["scans"]:
+        add("scans", deployment_id, int(day), canonical(_json(packages)))
+    for _seq, deployment_id, day, criticality, windows in tables["changes"]:
+        add("changes", deployment_id, int(day), canonical(criticality),
+            None if windows is None else canonical(_json(windows)))
+    for _seq, caller, token, day in tables["grants"]:
+        add("tokens", caller, token, int(day))
+    for day, slots, upgrades in tables["plans"]:
+        add("plans", int(day), canonical(slots), canonical(_json(upgrades)))
+    return events
+
+
+def same(got, want) -> bool:
+    """Equal as JSON values: types count, so true is not 1 and 1.0 is not 1."""
+    return canonical(got) == canonical(want)
+
+
+def _event(kind: str, ident, request: dict, record: dict, deployments: dict) -> tuple:  # pylint: disable=too-many-return-statements
+    """The durable event a success claims, after checking its answer is exactly what stage 1
+    answers to its request. Raises Unfit otherwise."""
+    day = request["day"]
+    if kind == "releases":
+        need(same(record, {"package": request.get("package"), "version": request.get("version"),
+                           "day": day}), "a release answer differs from its request")
+        return ("releases", request["package"], request["version"], day)
+    if kind == "advisories":
+        want = {f: request.get(f) for f in ("advisory_id", "package", "ranges", "severity",
+                                            "likelihood")}
+        need(same(record, {**want, "published_day": day, "exploited_day": None}),
+             "an advisory answer differs from its request")
+        return ("advisories", canonical(record))
+    if kind == "exploited":
+        need(record.get("advisory_id") == ident and same(record.get("exploited_day"), day),
+             "an exploit answer differs from its request")
+        return ("exploited", canonical(record))
+    if kind in ("scans", "changes"):
+        packages = record.get("packages")
+        need(set(record) == {"deployment_id", "team_id", "criticality", "windows", "packages",
+                             "last_scan_day"} and record["deployment_id"] == ident and
+             record["team_id"] == deployments[ident][0] and
+             type(record["criticality"]) is int and 1 <= record["criticality"] <= 5 and  # pylint: disable=unidiomatic-typecheck
+             _windows(record["windows"]) and isinstance(packages, list) and
+             all(_record(p, {"package", "version"}) for p in packages) and
+             [p["package"] for p in packages] == sorted(p["package"] for p in packages),
+             "a deployment answer is malformed")
+        if kind == "scans":
+            listed = request.get("packages")
+            need(isinstance(listed, list) and same(record["last_scan_day"], day) and
+                 same(packages, sorted(listed, key=lambda p: p["package"])),
+                 "a scan answer differs from its request")
+            return ("scans", ident, day, canonical(listed))
+        need(record["last_scan_day"] is None or type(record["last_scan_day"]) is int and  # pylint: disable=unidiomatic-typecheck
+             record["last_scan_day"] <= day, "a change answer has a later scan")
+        need(all(same(record[f], request[f]) for f in ("criticality", "windows")
+                 if f in request), "a change answer differs from its request")
+        windows = request.get("windows")
+        return ("changes", ident, day, canonical(request.get("criticality")),
+                None if windows is None else canonical(windows))
+    if kind == "tokens":
+        named = {k: request[k] for k in ("team_id", "role") if k in request}
+        need(len(named) == 1 and same(record, {**named, "day": day}),
+             "a token answer differs from its request")
+        caller = "team:" + named["team_id"] if "team_id" in named else named["role"]
+        return ("tokens", caller, request.get("token"), day)
+    need(set(record) == {"day", "slots", "upgrades"} and same(record["day"], day) and
+         same(record["slots"], request.get("slots")), "a plan answer differs from its request")
+    return ("plans", day, canonical(request.get("slots")), canonical(record["upgrades"]))
+
+
+def _check_responses(tables, callers, deployments, today) -> None:  # pylint: disable=too-many-locals
+    """Every completed response is one the stage-1 API could have given and replays as it
+    was. Each success answers its own request and accounts for exactly one durable event,
+    and every event has its success; the latest success is the highest accepted day."""
+    events = _ledger(tables)
+    advisory_ids = {row[0] for row in tables["advisories"]}
     highest, seen = 0, set()
-    for caller, key, path, body, status, response in rows:
+    for caller, key, path, body, status, response in tables["responses"]:
         need(caller in callers and 1 <= len(key) <= 200 and (caller, key) not in seen,
              "a completed response is not keyed to a caller")
         seen.add((caller, key))
         parts = [unquote(p) for p in path.split("/")[1:]] if path.startswith("/") else []
+        ident = None
         if len(parts) == 1 and parts[0] in ("tokens", "releases", "advisories", "plans"):
             kind = parts[0]
         elif len(parts) == 3 and parts[0] == "advisories" and parts[2] == "exploited":
-            need(parts[1] in advisories, "a response names an unknown advisory")
-            kind = "exploited"
+            need(parts[1] in advisory_ids, "a response names an unknown advisory")
+            kind, ident = "exploited", parts[1]
         elif len(parts) == 3 and parts[0] == "deployments" and parts[2] in ("scans", "changes"):
             need(parts[1] in deployments, "a response names an unknown deployment")
-            kind = parts[2]
+            kind, ident = parts[2], parts[1]
         else:
             raise Unfit("a completed response has no stage-1 path")
+        need(caller == ROLE[kind], "a completed response was made by a caller its route refuses")
         request = _json(body)
         need(isinstance(request, dict) and canonical(request) == body and
              type(request.get("day")) is int and request["day"] >= 0,  # pylint: disable=unidiomatic-typecheck
@@ -428,12 +518,13 @@ def _check_responses(rows, callers, deployments, advisories, today, made) -> Non
                  isinstance(answer[name], dict), "a success answers with the wrong record")
             need(request["day"] <= today, "a success is after the highest accepted day")
             highest = max(highest, request["day"])
-            successes[kind] = successes.get(kind, 0) + 1
+            event = _event(kind, ident, request, answer[name], deployments)
+            need(events.get(event, 0) > 0, f"a {kind} success has no matching record")
+            events[event] -= 1
         else:
             error = answer.get("error") if isinstance(answer, dict) else None
             need(isinstance(answer, dict) and set(answer) == {"error"} and
                  _record(error, {"code", "message"}) and
                  REFUSALS.get(error["code"]) == status, "a refusal is not one stage 1 gives")
     need(highest == today, "the highest accepted day is not the latest success")
-    for kind, count in made.items():
-        need(successes.get(kind, 0) == count, f"the {kind} records and their responses differ")
+    need(not any(events.values()), "a record has no completed response")
