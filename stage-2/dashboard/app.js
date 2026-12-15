@@ -1,6 +1,7 @@
 (function () {
   var seq = 0;
   var inflight = null;
+  var opened = false;
 
   function el(id) {
     return document.querySelector('[data-testid="' + id + '"]');
@@ -96,7 +97,9 @@
         showError("The token is not the ops token.");
         return;
       }
+      opened = true;
       showFleet(summary, listed.exposures);
+      if (ecosystem !== el("exposures-ecosystem").value) load();
     }).catch(function (err) {
       if (err && err.name === "AbortError") return;
       if (mine !== seq) return;
@@ -105,5 +108,10 @@
   }
 
   el("dashboard-open").addEventListener("click", load);
-  el("dashboard-refresh").addEventListener("click", load);
+  el("dashboard-refresh").addEventListener("click", function () {
+    if (opened) load();
+  });
+  el("exposures-ecosystem").addEventListener("change", function () {
+    if (opened) load();
+  });
 })();
