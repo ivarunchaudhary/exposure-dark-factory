@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Exposure</title>
+<link rel="stylesheet" href="/dashboard/app.css">
+</head>
+<body>
+<main>
+  <h1>Exposure</h1>
+  <label>Ops token <input data-testid="dashboard-token" type="text" autocomplete="off" spellcheck="false"></label>
+  <button type="button" data-testid="dashboard-open">Open</button>
+  <button type="button" data-testid="dashboard-refresh">Refresh</button>
+  <p data-testid="dashboard-error" hidden></p>
+  <label>Ecosystem
+    <select data-testid="exposures-ecosystem">
+      <option value="">Every ecosystem</option>
+      <option value="plain">plain</option>
+      <option value="wren">wren</option>
+      <option value="heron">heron</option>
+      <option value="crane">crane</option>
+    </select>
+  </label>
+  <section data-testid="summary" hidden>
+    <p>Day <span data-testid="summary-day"></span></p>
+    <p>Open exposures <span data-testid="summary-open-exposures"></span></p>
+    <p>Overdue <span data-testid="summary-overdue"></span></p>
+    <p>Exploited open <span data-testid="summary-exploited-open"></span></p>
+    <p>Risk <span data-testid="summary-risk"></span></p>
+  </section>
+  <div data-testid="exposures"></div>
+</main>
+<script src="/dashboard/app.js"></script>
+</body>
+</html>
