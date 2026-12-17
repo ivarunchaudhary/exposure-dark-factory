@@ -1,0 +1,24 @@
+{
+  "workspace": "/Users/varunchaudhary/Desktop/factory/band-work/result",
+  "sessions": 2,
+  "models": {
+    "claude-opus-5-5": {
+      "input": 790,
+      "cache_write": 2339047,
+      "cache_read": 87317466,
+      "output": 459730,
+      "first": "2026-12-14T18:54:47.475Z",
+      "last": "2026-12-17T16:15:54.887Z",
+      "sessions": 1
+    },
+    "gpt-6.2-sol": {
+      "input": 1460646,
+      "cache_write": 0,
+      "cache_read": 168935439,
+      "output": 98916,
+      "first": "2026-12-14T18:53:41.873Z",
+      "last": "2026-12-17T16:24:59.135Z",
+      "sessions": 1
+    }
+  }
+}
