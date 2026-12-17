@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from urllib.parse import unquote
 
 import migration
 import versions
@@ -247,9 +248,24 @@ def _eco(item: dict, request: dict | None = None) -> str:
     return "plain"
 
 
-def _pkgs(items) -> set:
+def _pkgs(items) -> list:
     need(isinstance(items, list), "a cached package list is not a list")
-    return {(_eco(item), item.get("package"), item.get("version")) for item in items}
+    return [(_eco(item), item.get("package"), item.get("version")) for item in items]
+
+
+def _canon(value) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _plans_equal(answer, stored) -> bool:
+    """Exact order and multiplicity. Ecosystem is filled only when a record omits it."""
+    need(isinstance(answer, list) and isinstance(stored, list), "a plan upgrade list is not a list")
+    if any(isinstance(item, dict) and "ecosystem" not in item for item in answer):
+        stored = [{**item, "ecosystem": item.get("ecosystem", "plain")} if isinstance(item, dict)
+                  else item for item in stored]
+        answer = [{**item, "ecosystem": "plain"} if isinstance(item, dict) else item
+                  for item in answer]
+    return _canon(answer) == _canon(stored)
 
 
 def _int(value, what: str) -> int:
@@ -315,7 +331,7 @@ def _match(caller, path, status, request, answer, releases, by_identity, yanks, 
              _int(record.get("slots"), "slots") == _int(request.get("slots"), "slots"),
              "a plan answer differs from its request")
         stored = plans.get((record.get("day"), record.get("slots")))
-        need(stored is not None and _pkgs(record.get("upgrades")) == _pkgs(stored),
+        need(stored is not None and _plans_equal(record.get("upgrades"), stored),
              "a plan success has no record")
         return
     if path == "/tokens" and status == 200:
@@ -331,7 +347,7 @@ def _match(caller, path, status, request, answer, releases, by_identity, yanks, 
         _role(caller, "advisories", None, deployments)
         _advisory(answer.get("advisory", {}), request, advisories, exploited=False)
         return
-    parts = path.split("/")
+    parts = [unquote(part) for part in path.split("/")]
     if len(parts) == 4 and parts[1] == "advisories" and parts[3] == "exploited" and status == 200:
         _role(caller, "exploited", None, deployments)
         _advisory(answer.get("advisory", {}), request, advisories, exploited=True)
@@ -359,11 +375,12 @@ def _advisory(record, request, advisories, exploited: bool) -> None:
          record.get("ranges") == json.loads(row[3]) and record.get("severity") == row[4] and
          record.get("likelihood") == row[5] and record.get("published_day") == int(row[6]),
          "an advisory success has no record")
-    exploited_day = None if row[7] is None else int(row[7])
-    need(record.get("exploited_day") == exploited_day, "an advisory success has no record")
     if exploited:
-        need(record.get("exploited_day") == request.get("day"),
+        exploited_day = None if row[7] is None else int(row[7])
+        need(record.get("exploited_day") == exploited_day == request.get("day"),
              "an exploit success has no record")
+    else:
+        need(record.get("exploited_day") is None, "a publication success shows an exploit flag")
 
 
 def _deployment(deployment_id, kind, request, record, scans, changes, deployments) -> None:
@@ -373,11 +390,11 @@ def _deployment(deployment_id, kind, request, record, scans, changes, deployment
     day = request.get("day")
     history = changes.get(deployment_id, [])
     if kind == "scans":
+        want = _pkgs(request.get("packages"))
         stored = [packages for scanned, packages in scans.get(deployment_id, [])
-                  if scanned == day]
-        need(stored and _pkgs(record.get("packages")) == _pkgs(request.get("packages")) ==
-             _pkgs(stored[-1]) and record.get("last_scan_day") == day,
-             "a scan success has no record")
+                  if scanned == day and _pkgs(packages) == want]
+        need(stored and sorted(_pkgs(record.get("packages"))) == sorted(want) and
+             record.get("last_scan_day") == day, "a scan success has no record")
     else:
         own = [item for item in history if item[0] == day and
                (item[1] == request.get("criticality") if "criticality" in request else True) and
