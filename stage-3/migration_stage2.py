@@ -155,3 +155,103 @@ def _consistent(tables: dict, today: int) -> None:
     for row in tables["plans"]:
         _past(row[0], today, "a plan")
         json.loads(row[2])
+    _events(tables, deployments)
+    _rule_now(tables)
+    _cached(tables, today)
+
+
+def _events(tables: dict, deployments: dict) -> None:
+    """Scan, release and exposure rows agree, and cached responses keep their identity.
+    A body imported from stage 1 may omit ecosystem; that is still accepted."""
+    released = {}
+    for ecosystem, package, version, identity, _day in tables["releases"]:
+        released.setdefault((ecosystem, package), set()).add((identity, version))
+    latest = {}
+    for seq, deployment_id, day, packages in sorted(tables["scans"]):
+        parsed = json.loads(packages)
+        seen = set()
+        for item in parsed:
+            need(isinstance(item, dict), "a scan package is not an object")
+            ecosystem = item.get("ecosystem", "plain")
+            package, version = item.get("package"), item.get("version")
+            need(ecosystem in versions.ECOSYSTEMS and isinstance(package, str) and
+                 isinstance(version, str), "a scan package is not a package")
+            need((ecosystem, package) not in seen, "a scan lists a package twice")
+            seen.add((ecosystem, package))
+            identity = versions.identity(ecosystem, version)
+            known = released.get((ecosystem, package), ())
+            need(any(got == identity for got, _text in known),
+                 "a scan names a version that is not released")
+        latest[deployment_id] = (day, parsed)
+    running = {}
+    for deployment_id, ecosystem, package, version in tables["running"]:
+        running.setdefault(deployment_id, {})[(ecosystem, package)] = version
+    for deployment_id, _team, _crit, _windows, last_scan in tables["deployments"]:
+        scanned = latest.get(deployment_id)
+        if last_scan is None:
+            need(scanned is None and deployment_id not in running, "a scan is missing its day")
+        else:
+            need(scanned is not None and scanned[0] == last_scan, "last_scan_day is not the latest scan")
+            got = running.get(deployment_id, {})
+            want = {(item.get("ecosystem", "plain"), item["package"]): item["version"]
+                    for item in scanned[1]}
+            need(got == want, "running does not match the latest scan")
+    advisories = {row[0]: (row[1], row[2]) for row in tables["advisories"]}
+    for row in tables["exposures"]:
+        need(advisories.get(row[1]) == (row[2], row[3]), "an exposure does not match its advisory")
+    for row in tables["closed_exposures"]:
+        need(advisories.get(row[2]) == (row[3], row[4]), "a closed exposure does not match its advisory")
+        need(int(row[6]) <= int(row[8]), "an exposure closes before it opens")
+    seen = set()
+    for caller, idem_key, path, body, status, response in tables["responses"]:
+        need((caller, idem_key) not in seen, "a cached response repeats a key")
+        seen.add((caller, idem_key))
+        need(isinstance(path, str) and path.startswith("/"), "a cached response has no path")
+        need(isinstance(status, int), "a cached response has no status")
+        json.loads(body)
+        json.loads(response)
+
+
+def _holds(ecosystem: str, version: str, ranges: str) -> bool:
+    at = versions.key(ecosystem, version)
+    keys = []
+    for one in json.loads(ranges):
+        low = None if one["introduced"] is None else versions.key(ecosystem, one["introduced"])
+        high = None if one["fixed"] is None else versions.key(ecosystem, one["fixed"])
+        keys.append((low, high))
+    return versions.inside(at, keys)
+
+
+def _rule_now(tables: dict) -> None:
+    """Open exposures are exactly rule 2 at each deployment's latest scan."""
+    running = {}
+    for deployment_id, ecosystem, package, version in tables["running"]:
+        running.setdefault(deployment_id, {})[(ecosystem, package)] = version
+    want = {}
+    for deployment_id, packages in running.items():
+        for (ecosystem, package), version in packages.items():
+            for advisory_id, adv_eco, adv_pkg, ranges, *_rest in tables["advisories"]:
+                if (adv_eco, adv_pkg) == (ecosystem, package) and \
+                        _holds(ecosystem, version, ranges):
+                    want[(deployment_id, advisory_id)] = (ecosystem, package, version)
+    got = {(row[0], row[1]): (row[2], row[3], row[4]) for row in tables["exposures"]}
+    need(got == want, "exposures are not rule 2 at the latest scan")
+
+
+def _cached(tables: dict, today: int) -> None:
+    """A cached success matches a stored record. A stage-1 body may omit ecosystem."""
+    releases = {(row[0], row[1], row[2], int(row[4])) for row in tables["releases"]}
+    for caller, _key, path, body, status, response in tables["responses"]:
+        if status not in (200, 201):
+            continue
+        request, answer = json.loads(body), json.loads(response)
+        need(isinstance(request, dict) and isinstance(answer, dict),
+             "a cached success is not an object")
+        if "day" in request:
+            need(type(request["day"]) is int and 0 <= request["day"] <= today,
+                 "a cached success is after the highest accepted day")
+        if path == "/releases" and status == 201:
+            record = answer.get("release", {})
+            ecosystem = record.get("ecosystem", request.get("ecosystem", "plain"))
+            need((ecosystem, record.get("package"), record.get("version"),
+                  record.get("day")) in releases, "a release success has no record")
