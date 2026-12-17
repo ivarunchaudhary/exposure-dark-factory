@@ -238,9 +238,178 @@ def _rule_now(tables: dict) -> None:
     need(got == want, "exposures are not rule 2 at the latest scan")
 
 
+def _eco(item: dict, request: dict | None = None) -> str:
+    """A stage-1 body may omit ecosystem; that means plain."""
+    if "ecosystem" in item:
+        return item["ecosystem"]
+    if request is not None and "ecosystem" in request:
+        return request["ecosystem"]
+    return "plain"
+
+
+def _pkgs(items) -> set:
+    need(isinstance(items, list), "a cached package list is not a list")
+    return {(_eco(item), item.get("package"), item.get("version")) for item in items}
+
+
+def _int(value, what: str) -> int:
+    need(type(value) is int, f"a cached {what} is not an integer")
+    return value
+
+
+def _role(caller: str, kind: str, deployment_id: str | None, deployments: dict) -> None:
+    if kind == "freezes":
+        if caller == "ops":
+            return
+        need(caller.startswith("team:") and deployment_id in deployments and
+             deployments[deployment_id][1] == caller[5:],
+             "a freeze success was made by a caller its route refuses")
+        return
+    roles = {"tokens": "ops", "plans": "ops", "changes": "ops", "releases": "feed",
+             "yanks": "feed", "advisories": "feed", "exploited": "feed", "scans": "scanner"}
+    need(caller == roles[kind], f"a {kind} success was made by a caller its route refuses")
+
+
+def _match(caller, path, status, request, answer, releases, by_identity, yanks, freezes,
+           advisories, scans, changes, grants, plans, deployments) -> None:
+    if path == "/releases" and status == 201:
+        _role(caller, "releases", None, deployments)
+        record = answer.get("release", {})
+        ecosystem = _eco(record, request)
+        need(record.get("package") == request.get("package") and
+             record.get("version") == request.get("version") and
+             _int(record.get("day"), "day") == _int(request.get("day"), "day"),
+             "a release answer differs from its request")
+        stored = releases.get((ecosystem, record.get("package"), record.get("version")))
+        need(stored is not None and stored[2] == record.get("day"),
+             "a release success has no record")
+        return
+    if path == "/yanks" and status == 200:
+        _role(caller, "yanks", None, deployments)
+        record = answer.get("yank", {})
+        ecosystem = _eco(record, request)
+        need(record.get("package") == request.get("package") and
+             _int(record.get("day"), "day") == _int(request.get("day"), "day"),
+             "a yank answer differs from its request")
+        text = by_identity.get((ecosystem, record.get("package"),
+                                versions.identity(ecosystem, record.get("version"))))
+        need(text == record.get("version") and
+             (ecosystem, record.get("package"), versions.identity(ecosystem, text),
+              record.get("day")) in yanks, "a yank success has no record")
+        return
+    if path == "/freezes" and status == 201:
+        record = answer.get("freeze", {})
+        _role(caller, "freezes", record.get("deployment_id"), deployments)
+        need(record.get("deployment_id") == request.get("deployment_id") and
+             _int(record.get("from"), "from") == _int(request.get("from"), "from") and
+             _int(record.get("until"), "until") == _int(request.get("until"), "until") and
+             _int(record.get("day"), "day") == _int(request.get("day"), "day"),
+             "a freeze answer differs from its request")
+        need((record.get("deployment_id"), record.get("from"), record.get("until"),
+              record.get("day")) in freezes, "a freeze success has no record")
+        return
+    if path == "/plans" and status == 201:
+        _role(caller, "plans", None, deployments)
+        record = answer.get("plan", {})
+        need(_int(record.get("day"), "day") == _int(request.get("day"), "day") and
+             _int(record.get("slots"), "slots") == _int(request.get("slots"), "slots"),
+             "a plan answer differs from its request")
+        stored = plans.get((record.get("day"), record.get("slots")))
+        need(stored is not None and _pkgs(record.get("upgrades")) == _pkgs(stored),
+             "a plan success has no record")
+        return
+    if path == "/tokens" and status == 200:
+        _role(caller, "tokens", None, deployments)
+        record = answer.get("token", {})
+        need(_int(record.get("day"), "day") == _int(request.get("day"), "day"),
+             "a token answer differs from its request")
+        who = "team:" + record["team_id"] if "team_id" in record else record.get("role")
+        need((who, request.get("token"), record.get("day")) in grants,
+             "a token success has no record")
+        return
+    if path == "/advisories" and status == 201:
+        _role(caller, "advisories", None, deployments)
+        _advisory(answer.get("advisory", {}), request, advisories, exploited=False)
+        return
+    parts = path.split("/")
+    if len(parts) == 4 and parts[1] == "advisories" and parts[3] == "exploited" and status == 200:
+        _role(caller, "exploited", None, deployments)
+        _advisory(answer.get("advisory", {}), request, advisories, exploited=True)
+        return
+    if len(parts) == 4 and parts[1] == "deployments" and parts[3] in ("scans", "changes"):
+        _role(caller, parts[3], parts[2], deployments)
+        _deployment(parts[2], parts[3], request, answer.get("deployment", {}),
+                    scans, changes, deployments)
+        return
+    need(False, "a cached success has no stage-2 path")
+
+
+def _advisory(record, request, advisories, exploited: bool) -> None:
+    row = advisories.get(record.get("advisory_id"))
+    need(row is not None, "an advisory success has no record")
+    ecosystem = _eco(record, request)
+    if not exploited:
+        need(record.get("package") == request.get("package") and
+             record.get("severity") == request.get("severity") and
+             record.get("likelihood") == request.get("likelihood") and
+             record.get("ranges") == request.get("ranges") and
+             record.get("advisory_id") == request.get("advisory_id"),
+             "an advisory answer differs from its request")
+    need(ecosystem == row[1] and record.get("package") == row[2] and
+         record.get("ranges") == json.loads(row[3]) and record.get("severity") == row[4] and
+         record.get("likelihood") == row[5] and record.get("published_day") == int(row[6]),
+         "an advisory success has no record")
+    exploited_day = None if row[7] is None else int(row[7])
+    need(record.get("exploited_day") == exploited_day, "an advisory success has no record")
+    if exploited:
+        need(record.get("exploited_day") == request.get("day"),
+             "an exploit success has no record")
+
+
+def _deployment(deployment_id, kind, request, record, scans, changes, deployments) -> None:
+    row = deployments.get(deployment_id)
+    need(row is not None and record.get("deployment_id") == deployment_id and
+         record.get("team_id") == row[1], "a deployment success has no record")
+    day = request.get("day")
+    history = changes.get(deployment_id, [])
+    if kind == "scans":
+        stored = [packages for scanned, packages in scans.get(deployment_id, [])
+                  if scanned == day]
+        need(stored and _pkgs(record.get("packages")) == _pkgs(request.get("packages")) ==
+             _pkgs(stored[-1]) and record.get("last_scan_day") == day,
+             "a scan success has no record")
+    else:
+        own = [item for item in history if item[0] == day and
+               (item[1] == request.get("criticality") if "criticality" in request else True) and
+               (item[2] == request.get("windows") if "windows" in request else
+                "windows" not in request)]
+        need(own, "a change success has no record")
+        if "criticality" in request:
+            need(record.get("criticality") == request["criticality"],
+                 "a change success has no record")
+        if "windows" in request:
+            need(record.get("windows") == request["windows"],
+                 "a change success has no record")
+
+
 def _cached(tables: dict, today: int) -> None:
     """A cached success matches a stored record. A stage-1 body may omit ecosystem."""
-    releases = {(row[0], row[1], row[2], int(row[4])) for row in tables["releases"]}
+    releases = {(row[0], row[1], row[2]): (row[2], row[3], int(row[4]))
+                for row in tables["releases"]}
+    by_identity = {(row[0], row[1], row[3]): row[2] for row in tables["releases"]}
+    yanks = {(row[0], row[1], row[2], int(row[3])) for row in tables["yanks"]}
+    freezes = {(row[1], int(row[2]), int(row[3]), int(row[4])) for row in tables["freezes"]}
+    advisories = {row[0]: row for row in tables["advisories"]}
+    scans = {}
+    for _seq, deployment_id, day, packages in tables["scans"]:
+        scans.setdefault(deployment_id, []).append((int(day), json.loads(packages)))
+    changes = {}
+    for _seq, deployment_id, day, criticality, windows in tables["changes"]:
+        changes.setdefault(deployment_id, []).append(
+            (int(day), criticality, None if windows is None else json.loads(windows)))
+    grants = {(row[1], row[2], int(row[3])) for row in tables["grants"]}
+    plans = {(int(row[0]), row[1]): json.loads(row[2]) for row in tables["plans"]}
+    deployments = {row[0]: row for row in tables["deployments"]}
     for caller, _key, path, body, status, response in tables["responses"]:
         if status not in (200, 201):
             continue
@@ -250,8 +419,5 @@ def _cached(tables: dict, today: int) -> None:
         if "day" in request:
             need(type(request["day"]) is int and 0 <= request["day"] <= today,
                  "a cached success is after the highest accepted day")
-        if path == "/releases" and status == 201:
-            record = answer.get("release", {})
-            ecosystem = record.get("ecosystem", request.get("ecosystem", "plain"))
-            need((ecosystem, record.get("package"), record.get("version"),
-                  record.get("day")) in releases, "a release success has no record")
+        _match(caller, path, status, request, answer, releases, by_identity, yanks, freezes,
+               advisories, scans, changes, grants, plans, deployments)
