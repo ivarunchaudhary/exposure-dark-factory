@@ -1,0 +1,5 @@
+body { font: 16px/1.4 sans-serif; margin: 1.5rem; }
+label, button { margin-right: 0.75rem; }
+[hidden] { display: none !important; }
+table { border-collapse: collapse; margin-top: 1rem; }
+td, th { border: 1px solid #ccc; padding: 0.25rem 0.5rem; text-align: left; }
