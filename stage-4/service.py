@@ -1,4 +1,4 @@
-"""Exposure, stage 3: the domain service behind the HTTP API.
+"""Exposure, stage 4: the domain service behind the HTTP API.
 
 The HTTP layer (server.py) owns the socket, the SQLite connection and the per-request
 transaction. This module owns everything else:
@@ -18,6 +18,13 @@ Stage 3 lets a release require versions of other packages of its ecosystem
 (`dependencies.py`), names on every exposure the top-level packages that bring it in, keeps
 every plan's upgrades of a deployment consistent with those requirements, reads the past
 (`history.py`) and takes over a stage-2 export (`migration_stage2.py`).
+
+Stage 4 lets the feed amend and withdraw advisories and flag an exploit late, lets a scan
+arrive up to 14 days late, reads a day as it was known at the end of a later one, lets
+teams accept the risk of an exposure until a day, and takes over a stage-3 export
+(`migration_stage3.py`). Exposures are worked out moment by moment (`timeline.py`): a
+late scan rebuilds its deployment's exposures; every other change applies at the moment
+it is accepted, which follows every moment already known.
 """
 from __future__ import annotations
 
@@ -38,6 +45,8 @@ import dependencies
 import history
 import migration
 import migration_stage2
+import migration_stage3
+import timeline
 import versions
 from versions import ECOSYSTEMS
 
@@ -47,12 +56,13 @@ PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 IDENT = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 BANDS = ((90, 7), (70, 30), (40, 90), (0, 180))       # spec §9: severity floor, days to fix
 EXPLOITED, OVERDUE = 10, 5                            # spec §11
-EXPORT_FORMAT, EXPORT_VERSION = "exposure-state", 3   # 1: a stage-1 export, 2: stage 2
+EXPORT_FORMAT, EXPORT_VERSION = "exposure-state", 4   # 1-3: a stage-1, -2 or -3 export
+LATE = 14                                             # stage 4: days a scan may lag
 # The image build writes a random signing key here (Platform's Dockerfile); it is shared by
 # every container of that image and appears in neither the repository nor the API. A run
 # outside the image creates its own key once, outside the repository, and keeps it.
 KEY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".exposure-export-key")
-LOCAL_KEY_FILE = os.path.join(tempfile.gettempdir(), "exposure-stage-3-export-key")
+LOCAL_KEY_FILE = os.path.join(tempfile.gettempdir(), "exposure-stage-4-export-key")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (name TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -71,7 +81,7 @@ CREATE TABLE IF NOT EXISTS running (
 CREATE INDEX IF NOT EXISTS running_package ON running (ecosystem, package);
 CREATE TABLE IF NOT EXISTS scans (
     seq INTEGER PRIMARY KEY, deployment_id TEXT NOT NULL, day TEXT NOT NULL,
-    packages TEXT NOT NULL);
+    packages TEXT NOT NULL, noted TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS changes (
     seq INTEGER PRIMARY KEY, deployment_id TEXT NOT NULL, day TEXT NOT NULL,
     criticality INTEGER, windows TEXT);
@@ -93,8 +103,17 @@ CREATE INDEX IF NOT EXISTS changes_deployment ON changes (deployment_id, seq);
 CREATE TABLE IF NOT EXISTS advisories (
     advisory_id TEXT PRIMARY KEY, ecosystem TEXT NOT NULL, package TEXT NOT NULL,
     ranges TEXT NOT NULL, severity INTEGER NOT NULL, likelihood INTEGER NOT NULL,
-    published_day TEXT NOT NULL, exploited_day TEXT);
+    published_day TEXT NOT NULL, exploited_day TEXT, amended_day TEXT, withdrawn_day TEXT,
+    flagged_day TEXT, published_ranges TEXT NOT NULL, published_severity INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS advisories_package ON advisories (ecosystem, package);
+CREATE TABLE IF NOT EXISTS amendments (
+    seq INTEGER PRIMARY KEY, advisory_id TEXT NOT NULL, day TEXT NOT NULL,
+    ranges TEXT NOT NULL, severity INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS amendments_advisory ON amendments (advisory_id, seq);
+CREATE TABLE IF NOT EXISTS acceptances (
+    seq INTEGER PRIMARY KEY, deployment_id TEXT NOT NULL, advisory_id TEXT NOT NULL,
+    from_day TEXT NOT NULL, until_day TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS acceptances_pair ON acceptances (deployment_id, advisory_id);
 CREATE TABLE IF NOT EXISTS exposures (
     deployment_id TEXT NOT NULL, advisory_id TEXT NOT NULL, ecosystem TEXT NOT NULL,
     package TEXT NOT NULL, version TEXT NOT NULL, opened_day TEXT NOT NULL,
@@ -120,14 +139,17 @@ TABLES = {
     "deployments": ("deployment_id", "team_id", "criticality", "windows", "last_scan_day",
                     "first_criticality", "first_windows"),
     "running": ("deployment_id", "ecosystem", "package", "version"),
-    "scans": ("seq", "deployment_id", "day", "packages"),
+    "scans": ("seq", "deployment_id", "day", "packages", "noted"),
     "changes": ("seq", "deployment_id", "day", "criticality", "windows"),
     "grants": ("seq", "caller", "token", "day"),
     "releases": ("ecosystem", "package", "version", "identity", "day", "requires"),
     "yanks": ("ecosystem", "package", "identity", "day"),
     "freezes": ("seq", "deployment_id", "start", "until", "day"),
     "advisories": ("advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood",
-                   "published_day", "exploited_day"),
+                   "published_day", "exploited_day", "amended_day", "withdrawn_day",
+                   "flagged_day", "published_ranges", "published_severity"),
+    "amendments": ("seq", "advisory_id", "day", "ranges", "severity"),
+    "acceptances": ("seq", "deployment_id", "advisory_id", "from_day", "until_day"),
     "exposures": ("deployment_id", "advisory_id", "ecosystem", "package", "version",
                   "opened_day", "fix_by"),
     "closed_exposures": ("seq", "deployment_id", "advisory_id", "ecosystem", "package",
@@ -181,8 +203,7 @@ def parse_ranges(text: str, ecosystem: str) -> list:
             for r in json.loads(text)]
 
 
-def days_to_fix(severity: int) -> int:
-    return next(days for floor, days in BANDS if severity >= floor)
+days_to_fix = timeline.days_to_fix
 
 
 def opt_int(text):
@@ -344,11 +365,12 @@ def deployment_record(conn, deployment_id: str) -> dict:
 
 def advisory_record(conn, advisory_id: str) -> dict:
     row = conn.execute("SELECT ecosystem, package, ranges, severity, likelihood, "
-                       "published_day, exploited_day FROM advisories WHERE advisory_id = ?",
-                       (advisory_id,)).fetchone()
+                       "published_day, exploited_day, amended_day, withdrawn_day "
+                       "FROM advisories WHERE advisory_id = ?", (advisory_id,)).fetchone()
     return {"advisory_id": advisory_id, "ecosystem": row[0], "package": row[1],
             "ranges": json.loads(row[2]), "severity": row[3], "likelihood": row[4],
-            "published_day": int(row[5]), "exploited_day": opt_int(row[6])}
+            "published_day": int(row[5]), "exploited_day": opt_int(row[6]),
+            "amended_day": opt_int(row[7]), "withdrawn_day": opt_int(row[8])}
 
 
 def known_deployment(conn, deployment_id: str, caller: str | None = None) -> None:
@@ -378,6 +400,18 @@ def open_exposure(conn, deployment_id, advisory_id, ecosystem, package, version,
                   str(day + days_to_fix(severity))))
 
 
+def close_exposure(conn, deployment_id, advisory_id, row, day) -> None:
+    """Close an open exposure at `day`. `row`: (any, ecosystem, package, version, opened_day,
+    fix_by). One that opened the same day is not kept: no end-of-day read shows it."""
+    if int(row[4]) < day:
+        conn.execute("INSERT INTO closed_exposures (deployment_id, advisory_id, ecosystem, "
+                     "package, version, opened_day, fix_by, closed_day) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                     (deployment_id, advisory_id, *row[1:], str(day)))
+    conn.execute("DELETE FROM exposures WHERE deployment_id = ? AND advisory_id = ?",
+                 (deployment_id, advisory_id))
+
+
 def rescan_exposures(conn, deployment_id: str, day: int) -> None:
     """Rule 2 after a scan: close what no longer holds, open what newly holds, and keep the
     running version, as the scan wrote it, on what still holds."""
@@ -388,7 +422,8 @@ def rescan_exposures(conn, deployment_id: str, day: int) -> None:
         at = versions.key(ecosystem, version)
         for advisory_id, ranges, severity in conn.execute(
                 "SELECT advisory_id, ranges, severity FROM advisories "
-                "WHERE ecosystem = ? AND package = ?", (ecosystem, package)):
+                "WHERE ecosystem = ? AND package = ? AND withdrawn_day IS NULL",
+                (ecosystem, package)):
             if inside(at, parse_ranges(ranges, ecosystem)):
                 holding[advisory_id] = (ecosystem, package, version, severity)
     held = {row[0]: row for row in conn.execute(
@@ -396,12 +431,7 @@ def rescan_exposures(conn, deployment_id: str, day: int) -> None:
         "WHERE deployment_id = ?", (deployment_id,))}
     for advisory_id, row in held.items():
         if advisory_id not in holding:
-            conn.execute("INSERT INTO closed_exposures (deployment_id, advisory_id, ecosystem, "
-                         "package, version, opened_day, fix_by, closed_day) "
-                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                         (deployment_id, advisory_id, *row[1:], str(day)))
-            conn.execute("DELETE FROM exposures WHERE deployment_id = ? AND advisory_id = ?",
-                         (deployment_id, advisory_id))
+            close_exposure(conn, deployment_id, advisory_id, row, day)
     for advisory_id, (ecosystem, package, version, severity) in holding.items():
         if advisory_id in held:
             if held[advisory_id][3] != version:
@@ -421,11 +451,12 @@ def exposure_rows(conn, where: str = "", params: tuple = (), tail: str = "") -> 
         " ORDER BY e.deployment_id, e.advisory_id " + tail, params).fetchall()
 
 
-def exposure_record(row, today: int, via: list) -> dict:
+def exposure_record(row, today: int, via: list, until) -> dict:
     fix_by = int(row[6])
     return {"deployment_id": row[0], "advisory_id": row[1], "ecosystem": row[2],
             "package": row[3], "version": row[4], "via": via, "opened_day": int(row[5]),
-            "fix_by": fix_by, "exploited": row[8] is not None, "overdue": today > fix_by}
+            "fix_by": fix_by, "exploited": row[8] is not None,
+            "overdue": today > fix_by and until is None, "accepted_until": until}
 
 
 def running_via(conn, deployment_ids, requires=None) -> dict:
@@ -643,9 +674,10 @@ class Planner:  # pylint: disable=too-few-public-methods,too-many-instance-attri
                 "SELECT deployment_id, ecosystem, package, version FROM running"):
             if deployment_id in self.windowed:
                 running.setdefault(deployment_id, {})[(ecosystem, package)] = version
+        accepted = history.accepted_on(self.conn, self.day)    # stage 4: weigh nothing today
         for deployment_id, advisory_id, ecosystem, package, fix_by in self.conn.execute(
                 "SELECT deployment_id, advisory_id, ecosystem, package, fix_by FROM exposures"):
-            if deployment_id in self.windowed:
+            if deployment_id in self.windowed and (deployment_id, advisory_id) not in accepted:
                 self.exposed.setdefault((deployment_id, (ecosystem, package)), {})[
                     advisory_id] = int(fix_by)
         self._load({p for packages in running.values() for p in packages})
@@ -976,7 +1008,8 @@ class Planner:  # pylint: disable=too-few-public-methods,too-many-instance-attri
         for advisory_id, ecosystem, package, ranges, severity, likelihood, published, \
                 exploited in self.conn.execute(
                     "SELECT advisory_id, ecosystem, package, ranges, severity, likelihood, "
-                    "published_day, exploited_day FROM advisories ORDER BY advisory_id"):
+                    "published_day, exploited_day FROM advisories "
+                    "WHERE withdrawn_day IS NULL ORDER BY advisory_id"):
             if (ecosystem, package) in by_package:
                 self.advisories[advisory_id] = (severity, likelihood, int(published),
                                                 opt_int(exploited))
@@ -1071,10 +1104,12 @@ def wipe(conn) -> None:
 KINDS = {
     "meta": "tt", "tokens": "tti", "teams": "t",
     "deployments": ("t", "t", "i", "j", "d?", "i", "j"),
-    "running": "tttt", "scans": ("i", "t", "d", "j"), "changes": ("i", "t", "d", "i?", "j?"),
+    "running": "tttt", "scans": ("i", "t", "d", "j", "d"),
+    "changes": ("i", "t", "d", "i?", "j?"),
     "grants": ("i", "t", "t", "d"), "releases": ("t", "t", "t", "j", "d", "j"),
     "yanks": ("t", "t", "j", "d"), "freezes": ("i", "t", "d", "d", "d"),
-    "advisories": ("t", "t", "t", "j", "i", "i", "d", "d?"),
+    "advisories": ("t", "t", "t", "j", "i", "i", "d", "d?", "d?", "d?", "d?", "j", "i"),
+    "amendments": ("i", "t", "d", "j", "i"), "acceptances": ("i", "t", "t", "d", "d"),
     "exposures": ("t", "t", "t", "t", "t", "d", "d"),
     "closed_exposures": ("i", "t", "t", "t", "t", "t", "d", "d", "d"),
     "plans": ("d", "i", "j"), "responses": ("t", "t", "t", "j", "i", "j"),
@@ -1149,7 +1184,7 @@ def _cell_ok(cell, kind: str) -> bool:
 
 def do_import(conn, raw: bytes) -> None:
     """Replace all state with an exported document, or refuse it (422) and change nothing:
-    this service's own signed snapshot, or a stage-1 or stage-2 export to take over."""
+    this service's own signed snapshot, or a stage-1, -2 or -3 export to take over."""
     foreign = invalid("not a document this service exported")
     document = parse_body(raw)
     if set(document) != {"format", "version", "tables", "checksum"} or \
@@ -1157,7 +1192,8 @@ def do_import(conn, raw: bytes) -> None:
         raise foreign
     if document["version"] == migration.STAGE_1_VERSION:
         try:
-            tables = migration_stage2.upgrade(migration.from_stage_1(document))
+            tables = migration_stage3.upgrade(
+                migration_stage2.upgrade(migration.from_stage_1(document)))
         except migration.Unfit as error:
             raise invalid(f"not a stage-1 export this service can take over: {error}") \
                 from None
@@ -1165,9 +1201,17 @@ def do_import(conn, raw: bytes) -> None:
         return
     if document["version"] == migration_stage2.STAGE_2_VERSION:
         try:
-            tables = migration_stage2.from_stage_2(document)
+            tables = migration_stage3.upgrade(migration_stage2.from_stage_2(document))
         except migration_stage2.Unfit as error:
             raise invalid(f"not a stage-2 export this service can take over: {error}") \
+                from None
+        _restore(conn, tables, foreign)
+        return
+    if document["version"] == migration_stage3.STAGE_3_VERSION:
+        try:
+            tables = migration_stage3.from_stage_3(document)
+        except migration_stage3.Unfit as error:
+            raise invalid(f"not a stage-3 export this service can take over: {error}") \
                 from None
         _restore(conn, tables, foreign)
         return
@@ -1187,7 +1231,8 @@ def do_import(conn, raw: bytes) -> None:
     if not hmac.compare_digest(document["checksum"], checksum(tables)):
         raise foreign
     names = [row[0] for row in tables["meta"]]
-    if names not in (["day"], ["as_of_floor", "day"]) or \
+    if names not in (["day"], ["as_of_floor", "day"], ["day", "predecessor_floor"],
+                     ["as_of_floor", "day", "predecessor_floor"]) or \
             not all(re.fullmatch(r"0|[1-9][0-9]*", row[1]) for row in tables["meta"]):
         raise foreign
     _restore(conn, tables, foreign)
@@ -1355,9 +1400,11 @@ def apply_advisory(conn, body, day):
     ranges = [{"introduced": r["introduced"], "fixed": r["fixed"]} for r in body["ranges"]]
     text = json.dumps(ranges)
     conn.execute("INSERT INTO advisories (advisory_id, ecosystem, package, ranges, severity, "
-                 "likelihood, published_day, exploited_day) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+                 "likelihood, published_day, exploited_day, amended_day, withdrawn_day, "
+                 "flagged_day, published_ranges, published_severity) "
+                 "VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, ?)",
                  (advisory_id, ecosystem, package, text, body["severity"], body["likelihood"],
-                  str(day)))
+                  str(day), text, body["severity"]))
     parsed = parse_ranges(text, ecosystem)
     for deployment_id, version in conn.execute(
             "SELECT deployment_id, version FROM running WHERE ecosystem = ? AND package = ?",
@@ -1373,14 +1420,106 @@ def check_day_body(body):
     a_day(body)
 
 
+def check_flag_body(body):
+    """Stage 4, Exploits found late: `since`, a day from 0 to the flag's `day`."""
+    fields(body, "the body", ("day",), ("since",))
+    day = a_day(body)
+    if "since" in body:
+        an_int(body["since"], "since", 0, day)
+
+
+def still_published(conn, advisory_id: str) -> None:
+    if conn.execute("SELECT withdrawn_day FROM advisories WHERE advisory_id = ?",
+                    (advisory_id,)).fetchone()[0] is not None:
+        raise Refusal(409, "withdrawn", f"{advisory_id} is withdrawn")
+
+
 def apply_exploited(advisory_id):
-    def apply(conn, _body, day):
-        row = conn.execute("SELECT exploited_day FROM advisories WHERE advisory_id = ?",
-                           (advisory_id,)).fetchone()
+    def apply(conn, body, day):
+        still_published(conn, advisory_id)
+        row = conn.execute("SELECT exploited_day, published_day FROM advisories "
+                           "WHERE advisory_id = ?", (advisory_id,)).fetchone()
         if row[0] is not None:
             raise Refusal(409, "already_exploited", f"{advisory_id} is already flagged")
-        conn.execute("UPDATE advisories SET exploited_day = ? WHERE advisory_id = ?",
+        since = body.get("since", day)
+        if since < int(row[1]):
+            raise Refusal(409, "before_publication",
+                          f"{advisory_id} was published on day {row[1]}")
+        conn.execute("UPDATE advisories SET exploited_day = ?, flagged_day = ? "
+                     "WHERE advisory_id = ?", (str(since), str(day), advisory_id))
+        return 200, {"advisory": advisory_record(conn, advisory_id)}
+    return apply
+
+
+def check_amendment_body(ecosystem: str):
+    """Stage 4: `day` and at least one of `ranges` and `severity`, each as in spec §7."""
+    def check(body):
+        fields(body, "the body", ("day",), ("ranges", "severity"))
+        a_day(body)
+        if "ranges" not in body and "severity" not in body:
+            raise invalid("an amendment needs ranges or severity")
+        if "severity" in body:
+            an_int(body["severity"], "severity", 0, 100)
+        if "ranges" in body:
+            ranges = body["ranges"]
+            if not isinstance(ranges, list) or not 1 <= len(ranges) <= 10:
+                raise invalid("ranges must hold 1 to 10 ranges")
+            for one in ranges:
+                a_range(one, ecosystem)
+    return check
+
+
+def apply_amendment(advisory_id):
+    """From the amendment on, the advisory has the new values: what it covers changes at
+    this moment, which follows every moment already known, and the fix-by day of every
+    exposure open to it follows its new severity (stage 4, rule 5)."""
+    def apply(conn, body, day):
+        still_published(conn, advisory_id)
+        ecosystem, package, ranges, severity = conn.execute(
+            "SELECT ecosystem, package, ranges, severity FROM advisories "
+            "WHERE advisory_id = ?", (advisory_id,)).fetchone()
+        if "ranges" in body:
+            ranges = json.dumps([{"introduced": r["introduced"], "fixed": r["fixed"]}
+                                 for r in body["ranges"]])
+        severity = body.get("severity", severity)
+        conn.execute("UPDATE advisories SET ranges = ?, severity = ?, amended_day = ? "
+                     "WHERE advisory_id = ?", (ranges, severity, str(day), advisory_id))
+        conn.execute("INSERT INTO amendments (seq, advisory_id, day, ranges, severity) "
+                     "VALUES (?, ?, ?, ?, ?)",
+                     (timeline.next_seq(conn), advisory_id, str(day), ranges, severity))
+        parsed = parse_ranges(ranges, ecosystem)
+        held = {row[0]: row for row in conn.execute(
+            "SELECT deployment_id, ecosystem, package, version, opened_day, fix_by "
+            "FROM exposures WHERE advisory_id = ?", (advisory_id,))}
+        for deployment_id, version in conn.execute(
+                "SELECT deployment_id, version FROM running WHERE ecosystem = ? AND "
+                "package = ?", (ecosystem, package)).fetchall():
+            if not inside(versions.key(ecosystem, version), parsed):
+                continue
+            if deployment_id in held:
+                opened = int(held.pop(deployment_id)[4])
+                conn.execute("UPDATE exposures SET fix_by = ? WHERE deployment_id = ? AND "
+                             "advisory_id = ?", (str(opened + days_to_fix(severity)),
+                                                 deployment_id, advisory_id))
+            else:
+                open_exposure(conn, deployment_id, advisory_id, ecosystem, package, version,
+                              day, severity)
+        for deployment_id, row in held.items():
+            close_exposure(conn, deployment_id, advisory_id, row, day)
+        return 200, {"advisory": advisory_record(conn, advisory_id)}
+    return apply
+
+
+def apply_withdrawal(advisory_id):
+    """From the withdrawal on, the advisory exposes nothing."""
+    def apply(conn, _body, day):
+        still_published(conn, advisory_id)
+        conn.execute("UPDATE advisories SET withdrawn_day = ? WHERE advisory_id = ?",
                      (str(day), advisory_id))
+        for row in conn.execute(
+                "SELECT deployment_id, ecosystem, package, version, opened_day, fix_by "
+                "FROM exposures WHERE advisory_id = ?", (advisory_id,)).fetchall():
+            close_exposure(conn, row[0], advisory_id, row, day)
         return 200, {"advisory": advisory_record(conn, advisory_id)}
     return apply
 
@@ -1413,15 +1552,60 @@ def apply_scan(deployment_id):
                 raise Refusal(409, "unknown_release",
                               f"{ecosystem} {one['package']} {one['version']} is not released")
             rows.append((deployment_id, ecosystem, one["package"], one["version"]))
-        conn.execute("DELETE FROM running WHERE deployment_id = ?", (deployment_id,))
-        conn.executemany("INSERT INTO running (deployment_id, ecosystem, package, version) "
-                         "VALUES (?, ?, ?, ?)", rows)
-        conn.execute("UPDATE deployments SET last_scan_day = ? WHERE deployment_id = ?",
-                     (str(day), deployment_id))
-        conn.execute("INSERT INTO scans (deployment_id, day, packages) VALUES (?, ?, ?)",
-                     (deployment_id, str(day), canonical(body["packages"])))
-        rescan_exposures(conn, deployment_id, day)
+        today = highest_day(conn)
+        last = opt_int(conn.execute("SELECT last_scan_day FROM deployments "
+                                    "WHERE deployment_id = ?", (deployment_id,)).fetchone()[0])
+        conn.execute("INSERT INTO scans (seq, deployment_id, day, packages, noted) "
+                     "VALUES (?, ?, ?, ?, ?)",
+                     (timeline.next_seq(conn), deployment_id, str(day),
+                      canonical(body["packages"]), str(max(day, today))))
+        if last is None or day >= last:
+            # The deployment's latest scan: what it runs from now on.
+            conn.execute("DELETE FROM running WHERE deployment_id = ?", (deployment_id,))
+            conn.executemany("INSERT INTO running (deployment_id, ecosystem, package, "
+                             "version) VALUES (?, ?, ?, ?)", rows)
+            conn.execute("UPDATE deployments SET last_scan_day = ? WHERE deployment_id = ?",
+                         (str(day), deployment_id))
+        if day >= today:
+            rescan_exposures(conn, deployment_id, day)
+        else:
+            # A late scan: moments already known follow it, so work the deployment out
+            # again from its first scan.
+            timeline.rebuild(conn, deployment_id)
         return 200, {"deployment": deployment_record(conn, deployment_id)}
+    return apply
+
+
+def scan_stale(conn, day: int) -> bool:
+    """Stage 4, Late scans: a scan may be dated up to 14 days before the highest accepted
+    day, but not before the highest day of a stage-3 document this service took over."""
+    floor = conn.execute("SELECT value FROM meta WHERE name = 'predecessor_floor'").fetchone()
+    return day < highest_day(conn) - LATE or (floor is not None and day < int(floor[0]))
+
+
+def check_acceptance_body(body):
+    fields(body, "the body", ("deployment_id", "advisory_id", "until", "day"))
+    day = a_day(body)
+    an_id(body["deployment_id"], "deployment_id")
+    an_id(body["advisory_id"], "advisory_id")
+    an_int(body["until"], "until", day)
+
+
+def apply_acceptance(caller):
+    """Stage 4, Accepted risk: a team (its own deployments) or ops accepts an open exposure
+    from the request's day to `until`."""
+    def apply(conn, body, day):
+        deployment_id, advisory_id = body["deployment_id"], body["advisory_id"]
+        known_deployment(conn, deployment_id, caller)
+        if conn.execute("SELECT 1 FROM exposures WHERE deployment_id = ? AND advisory_id = ?",
+                        (deployment_id, advisory_id)).fetchone() is None:
+            raise Refusal(409, "not_exposed",
+                          f"{deployment_id} has no open exposure to {advisory_id}")
+        conn.execute("INSERT INTO acceptances (deployment_id, advisory_id, from_day, "
+                     "until_day) VALUES (?, ?, ?, ?)",
+                     (deployment_id, advisory_id, str(day), str(body["until"])))
+        return 201, {"acceptance": {"deployment_id": deployment_id, "advisory_id": advisory_id,
+                                    "from": day, "until": body["until"]}}
     return apply
 
 
@@ -1467,9 +1651,9 @@ def apply_plan(conn, body, day):
     return 201, {"plan": {"day": day, "slots": body["slots"], "upgrades": upgrades}}
 
 
-def change_state(conn, caller, path, headers, raw, check, apply):  # pylint: disable=too-many-arguments,too-many-positional-arguments
+def change_state(conn, caller, path, headers, raw, check, apply, stale=None):  # pylint: disable=too-many-arguments,too-many-positional-arguments
     """The tail of every state-changing request, in spec §4's order: the body, a repeated
-    key (§12), stale_time (§3), then the state the request needs."""
+    key (§12), stale_time (§3, or `stale` for a scan), then the state the request needs."""
     body = parse_body(raw)
     check(body)
     key = header(headers, "Idempotency-Key")
@@ -1485,7 +1669,7 @@ def change_state(conn, caller, path, headers, raw, check, apply):  # pylint: dis
         return seen[2], json.loads(seen[3])
     day = body["day"]
     try:
-        if day < highest_day(conn):
+        if (stale(conn, day) if stale else day < highest_day(conn)):
             raise Refusal(409, "stale_time", "day is before the latest accepted day")
         status, answer = apply(conn, body, day)
     except Refusal as refusal:
@@ -1512,13 +1696,14 @@ def list_exposures(conn, caller: str, query: dict) -> dict:
             raise invalid("after must be <deployment_id>/<advisory_id>")
         after = parts
     as_of = an_as_of(conn, query)
+    known = a_known(conn, query, as_of)
     if "ecosystem" in query and query["ecosystem"] not in ECOSYSTEMS:
         raise invalid("ecosystem must be one of " + ", ".join(ECOSYSTEMS))
     if as_of is not None:
         if "deployment_id" in query:
             known_deployment(conn, query["deployment_id"], caller)
         rows, more = history.exposures_at(
-            conn, as_of, ecosystem=query.get("ecosystem"),
+            conn, as_of, known=known, ecosystem=query.get("ecosystem"),
             deployment_id=query.get("deployment_id"),
             team_id=caller[5:] if caller.startswith("team:") else None,
             after=tuple(after) if after else None, limit=limit)
@@ -1542,7 +1727,9 @@ def list_exposures(conn, caller: str, query: dict) -> dict:
     today = highest_day(conn)
     rows = rows[:limit + 1]
     via = running_via(conn, sorted({r[0] for r in rows[:limit]}))
-    return {"exposures": [exposure_record(r, today, via[r[0]].get((r[2], r[3]), []))
+    accepted = history.accepted_on(conn, today)
+    return {"exposures": [exposure_record(r, today, via[r[0]].get((r[2], r[3]), []),
+                                          accepted.get((r[0], r[1])))
                           for r in rows[:limit]],
             "has_more": len(rows) > limit}
 
@@ -1563,6 +1750,22 @@ def an_as_of(conn, query: dict):
     return day
 
 
+def a_known(conn, query: dict, as_of):
+    """Stage 4, Reading what was known: `known`, a day from `as_of` to the highest accepted
+    day and not before the highest day of a stage-3 document this service took over; None
+    when absent; 422 otherwise, or when it comes without `as_of`."""
+    if "known" not in query:
+        return None
+    text = query["known"]
+    if as_of is None or not re.fullmatch(r"0|[1-9][0-9]*", text, re.ASCII):
+        raise invalid("known must be a day, together with as_of")
+    day = int(text)
+    floor = conn.execute("SELECT value FROM meta WHERE name = 'predecessor_floor'").fetchone()
+    if not as_of <= day <= highest_day(conn) or (floor is not None and day < int(floor[0])):
+        raise invalid("known is outside the days this service can read")
+    return day
+
+
 def _before(column: str, compare: str) -> str:
     """SQL: the decimal-text day in `column` compares to :today by `compare` (< or <=).
     Days carry no leading zeros, so a shorter text is a smaller number."""
@@ -1571,13 +1774,18 @@ def _before(column: str, compare: str) -> str:
 
 
 SUMMARY = f"""
-SELECT count(*), ifnull(sum(late), 0), ifnull(sum(flagged), 0),
-       ifnull(sum(base * (CASE WHEN hit THEN {EXPLOITED} ELSE 1 END)
-                       * (CASE WHEN late THEN {OVERDUE} ELSE 1 END)), 0)
+SELECT count(*), ifnull(sum(late AND NOT okay), 0), ifnull(sum(flagged), 0),
+       ifnull(sum(CASE WHEN okay THEN 0 ELSE
+                  base * (CASE WHEN hit THEN {EXPLOITED} ELSE 1 END)
+                       * (CASE WHEN late THEN {OVERDUE} ELSE 1 END) END), 0)
 FROM (SELECT d.criticality * a.severity AS base,
              {_before("e.fix_by", "<")} AS late,
              a.exploited_day IS NOT NULL AS flagged,
-             (a.exploited_day IS NOT NULL AND {_before("a.exploited_day", "<=")}) AS hit
+             (a.exploited_day IS NOT NULL AND {_before("a.exploited_day", "<=")}) AS hit,
+             EXISTS (SELECT 1 FROM acceptances c WHERE c.deployment_id = e.deployment_id
+                     AND c.advisory_id = e.advisory_id
+                     AND {_before("c.from_day", "<=")}
+                     AND NOT {_before("c.until_day", "<")}) AS okay
       FROM exposures e
       JOIN advisories a ON a.advisory_id = e.advisory_id
       JOIN deployments d ON d.deployment_id = e.deployment_id)
@@ -1585,8 +1793,9 @@ FROM (SELECT d.criticality * a.severity AS base,
 
 
 def summary(conn) -> dict:
-    """Spec §11 as of the highest accepted day. Days compare exactly as decimal text; each
-    weight is at most 5 x 100 x 10 x 5, so the sums stay far inside SQLite's integers."""
+    """Spec §11 as of the highest accepted day, an accepted exposure weighing nothing and
+    never overdue (stage 4). Days compare exactly as decimal text; each weight is at most
+    5 x 100 x 10 x 5, so the sums stay far inside SQLite's integers."""
     today = highest_day(conn)
     count, overdue, exploited, risk = conn.execute(SUMMARY, {"today": str(today)}).fetchone()
     return {"day": today, "open_exposures": count, "overdue": overdue,
@@ -1622,11 +1831,13 @@ def route(conn, method, target, headers, raw):  # pylint: disable=too-many-retur
         return test_route(conn, method, parts[1], raw)
 
     known = {("tokens",), ("releases",), ("advisories",), ("plans",), ("summary",),
-             ("exposures",), ("yanks",), ("freezes",)}
+             ("exposures",), ("yanks",), ("freezes",), ("acceptances",)}
     shape = tuple(parts)
     if shape not in known and not (
             len(parts) == 2 and parts[0] in ("advisories", "deployments") or
             len(parts) == 3 and (parts[0], parts[2]) in (("advisories", "exploited"),
+                                                         ("advisories", "amendments"),
+                                                         ("advisories", "withdrawal"),
                                                          ("deployments", "scans"),
                                                          ("deployments", "changes"))):
         raise not_found("no such path")
@@ -1643,7 +1854,9 @@ def route(conn, method, target, headers, raw):  # pylint: disable=too-many-retur
                 raise wrong_method()
             permit(caller, "ops")
             as_of = an_as_of(conn, query)
-            return 200, summary(conn) if as_of is None else history.summary_at(conn, as_of)
+            known = a_known(conn, query, as_of)
+            return 200, summary(conn) if as_of is None else \
+                history.summary_at(conn, as_of, known)
         if name == "exposures":
             if method != "GET":
                 raise wrong_method()
@@ -1670,6 +1883,10 @@ def route(conn, method, target, headers, raw):  # pylint: disable=too-many-retur
             permit(caller, "ops", "team")
             return change_state(conn, caller, path, headers, raw, check_freeze_body,
                                 apply_freeze(caller))
+        if name == "acceptances":
+            permit(caller, "ops", "team")
+            return change_state(conn, caller, path, headers, raw, check_acceptance_body,
+                                apply_acceptance(caller))
         permit(caller, "ops")                                       # plans
         return change_state(conn, caller, path, headers, raw, check_plan_body, apply_plan)
 
@@ -1694,16 +1911,23 @@ def route(conn, method, target, headers, raw):  # pylint: disable=too-many-retur
     action = parts[2]
     if kind == "advisories":
         permit(caller, "feed")
-        if conn.execute("SELECT 1 FROM advisories WHERE advisory_id = ?",
-                        (ident,)).fetchone() is None:
+        row = conn.execute("SELECT ecosystem FROM advisories WHERE advisory_id = ?",
+                           (ident,)).fetchone()
+        if row is None:
             raise not_found(f"no advisory {ident}")
-        return change_state(conn, caller, path, headers, raw, check_day_body,
+        if action == "amendments":
+            return change_state(conn, caller, path, headers, raw,
+                                check_amendment_body(row[0]), apply_amendment(ident))
+        if action == "withdrawal":
+            return change_state(conn, caller, path, headers, raw, check_day_body,
+                                apply_withdrawal(ident))
+        return change_state(conn, caller, path, headers, raw, check_flag_body,
                             apply_exploited(ident))
     if action == "scans":
         permit(caller, "scanner")
         known_deployment(conn, ident)
         return change_state(conn, caller, path, headers, raw, check_scan_body,
-                            apply_scan(ident))
+                            apply_scan(ident), stale=scan_stale)
     permit(caller, "ops")
     known_deployment(conn, ident)
     return change_state(conn, caller, path, headers, raw, check_change_body,
